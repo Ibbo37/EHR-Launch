@@ -8,13 +8,13 @@ const SCOPES = "offline_access patient/AllergyIntolerance.read patient/CareTeam.
 
 
 // 🔑 CONFIG (replace if needed)
-const CLIENT_ID = "nd-QGxWI9TjqSC4B4IlzJAdxc0yY9BOuJSmENtVSVC8";
-const CLIENT_SECRET = "cgWYOJrkofCrE03z8IaoYunKYGCIiQSrf7OsLJQqRMGsAcYt2-bvyvIa9_dxH6az";
+const CLIENT_ID = "ZdM70JYWn1GMmgX3ucolhmuC95V-2WGUm3QNG8QRpHU";
+const CLIENT_SECRET = "Hv6fPzsG-9Qnynh5atmV2RYIqXxnapElowXzdfh3801axee7iGaIZEtprwyyafSO";
 const REDIRECT_URI = "https://ehr-launch.onrender.com/callback";
 
 const AUTH_URL =
-  "https://staging-oauthserver.ecwcloud.com/oauth/oauth2/authorize";
-const TOKEN_URL = "https://staging-oauthserver.ecwcloud.com/oauth/oauth2/token";
+  "https://oauthserver.eclinicalworks.com/oauth/oauth2/authorize";
+const TOKEN_URL = "https://oauthserver.eclinicalworks.com/oauth/oauth2/token";
 
 // 🧠 Temporary in-memory store (for demo only)
 let sessionStore = {};
