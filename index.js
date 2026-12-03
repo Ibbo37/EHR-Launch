@@ -24,10 +24,8 @@ function generatePKCE() {
   return { code_verifier, code_challenge };
 }
 
-function getCookie(req, name) {
-  const raw = req.headers.cookie || "";
-  const hit = raw.split(";").map((c) => c.trim()).find((c) => c.startsWith(name + "="));
-  return hit ? decodeURIComponent(hit.split("=")[1]) : null;
+function getSid(req) {
+  return req.query.sid || req.headers["x-session-id"] || null;
 }
 
 // ---------- FHIR helpers ----------
@@ -137,9 +135,9 @@ app.get("/callback", async (req, res) => {
     session.patient = tokenResponse.data.patient;
     session.refresh_token = tokenResponse.data.refresh_token;
 
-    // Keep the token server-side; browser only gets an opaque session id
-    res.setHeader("Set-Cookie", `sid=${state}; HttpOnly; Secure; SameSite=Lax; Path=/; Max-Age=3600`);
-    res.redirect("/app");
+    // Token stays server-side. The page runs inside eCW's iframe, where
+    // browsers block cookies, so we pass an opaque session id in the URL.
+    res.redirect(`/app?sid=${state}`);
   } catch (err) {
     console.error("Token Error:", err.response?.data || err.message);
     res.status(500).json({ error: "Token exchange failed", details: err.response?.data || err.message });
@@ -249,7 +247,7 @@ document.addEventListener("keydown", (ev) => { if (ev.key === "Escape") closeMod
 
 (async function init() {
   try {
-    const r = await fetch("/api/data");
+    const sid = new URLSearchParams(location.search).get("sid") || "";\n    const r = await fetch("/api/data?sid=" + encodeURIComponent(sid));
     const data = await r.json();
     if (!r.ok) throw new Error(data.error || "Failed");
 
@@ -286,7 +284,7 @@ app.get("/app", (req, res) => {
 });
 
 app.get("/api/data", async (req, res) => {
-  const session = sessionStore[getCookie(req, "sid")];
+  const session = sessionStore[getSid(req)];
   if (!session?.access_token) return res.status(401).json({ error: "Not logged in. Launch from the EHR again." });
 
   try {
