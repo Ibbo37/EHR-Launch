@@ -154,14 +154,13 @@ const INDEX_HTML = `<!DOCTYPE html>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Patient Encounters</title>
-<script src="https://cdn.jsdelivr.net/npm/fullcalendar@6.1.15/index.global.min.js"></script>
 <style>
-  :root { --bg:#f4f6fa; --card:#fff; --text:#1b2330; --muted:#6b7686; --line:#e3e8ef; --brand:#2563eb; }
+  :root { --bg:#f4f6fa; --card:#fff; --text:#1b2330; --muted:#6b7686; --line:#e3e8ef; --brand:#2563eb; --h:60px; }
   * { box-sizing:border-box; }
-  body { margin:0; font-family:system-ui,-apple-system,"Segoe UI",Roboto,sans-serif; background:var(--bg); color:var(--text); }
-  .wrap { max-width:1200px; margin:0 auto; padding:20px; display:grid; gap:16px; grid-template-columns:320px 1fr; }
+  body { margin:0; font-family:"Open Sans",system-ui,-apple-system,"Segoe UI",Roboto,sans-serif; background:var(--bg); color:var(--text); }
+  .wrap { max-width:1400px; margin:0 auto; padding:16px; display:grid; gap:16px; grid-template-columns:300px minmax(0,1fr); align-items:start; }
   @media (max-width:900px){ .wrap{ grid-template-columns:1fr; } }
-  .card { background:var(--card); border:1px solid var(--line); border-radius:14px; padding:18px; }
+  .card { background:var(--card); border:1px solid var(--line); border-radius:12px; padding:18px; }
   .avatar { width:56px; height:56px; border-radius:50%; background:var(--brand); color:#fff; display:flex; align-items:center; justify-content:center; font-size:22px; font-weight:600; }
   h1 { font-size:18px; margin:10px 0 2px; }
   .sub { color:var(--muted); font-size:13px; }
@@ -170,8 +169,31 @@ const INDEX_HTML = `<!DOCTYPE html>
   dd { margin:2px 0 0; font-size:14px; word-break:break-word; }
   .badge { display:inline-block; padding:2px 8px; border-radius:999px; font-size:12px; background:#e8efff; color:var(--brand); }
   #state { padding:40px; text-align:center; color:var(--muted); }
-  .fc { font-size:14px; }
-  .fc-event { cursor:pointer; }
+
+  /* ---------- Day view (scheduler style) ---------- */
+  .dv { border:1px solid #cfd4da; background:#fff; }
+  .dv-bar { background:#5b6368; color:#fff; display:flex; align-items:center; gap:10px; padding:6px 10px; flex-wrap:wrap; }
+  .dv-bar .mid { flex:1; display:flex; justify-content:center; align-items:center; gap:10px; font-size:15px; min-width:200px; }
+  .dv-bar .nav { background:none; border:0; color:#fff; font-size:20px; cursor:pointer; line-height:1; padding:0 6px; }
+  .dv-bar .btn, .dv-bar select, .dv-bar input { font:inherit; font-size:12px; border:0; border-radius:4px; padding:4px 8px; background:#fff; color:#222; cursor:pointer; }
+  .dv-scroll { max-height:640px; overflow:auto; position:relative; }
+  .grid { display:grid; min-width:max-content; width:100%; }
+  .hd { position:sticky; top:0; z-index:5; background:#fff; border-bottom:1px solid #cfd4da; text-align:center; padding:6px 4px 4px; min-height:56px; }
+  .hd b { font-size:14px; }
+  .info { display:inline-flex; align-items:center; justify-content:center; width:16px; height:16px; border-radius:50%; background:#111; color:#fff; font-size:11px; font-weight:700; cursor:pointer; margin-top:4px; font-style:normal; }
+  .tl { position:relative; height:calc(var(--h) * 24); background:#fff; }
+  .tl div { position:absolute; left:6px; right:6px; height:calc(var(--h) - 1px); border:1px solid #d9dde1; background:#fff; padding:3px 6px; font-size:14px; white-space:nowrap; }
+  .tl small { font-size:11px; }
+  .col { position:relative; height:calc(var(--h) * 24); background:#eaeaea; border-left:1px solid #fff; }
+  .col .work { position:absolute; left:0; right:0; background:#808080; }
+  .col::after { content:""; position:absolute; inset:0; pointer-events:none;
+    background-image:repeating-linear-gradient(to bottom, transparent 0, transparent calc(var(--h) - 1px), rgba(255,255,255,.55) calc(var(--h) - 1px), rgba(255,255,255,.55) var(--h)); }
+  .ev { position:absolute; z-index:2; background:var(--brand); color:#fff; border:1px solid #fff; border-radius:4px; padding:2px 6px; font-size:12px; line-height:1.25; overflow:hidden; cursor:pointer; text-align:left; }
+  .ev:hover { filter:brightness(1.1); box-shadow:0 2px 8px rgba(0,0,0,.35); z-index:3; }
+  .ev b { display:block; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
+  .ev span { display:block; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; opacity:.92; }
+  .empty { position:sticky; top:70px; z-index:4; text-align:center; padding:12px; color:#fff; font-size:13px; }
+
   /* modal */
   #overlay { position:fixed; inset:0; background:rgba(15,23,42,.45); display:none; align-items:center; justify-content:center; padding:16px; z-index:50; }
   #overlay.open { display:flex; }
@@ -186,26 +208,42 @@ const INDEX_HTML = `<!DOCTYPE html>
 <body>
 <div class="wrap">
   <aside class="card" id="patientCard"><div id="state">Loading…</div></aside>
-  <main class="card"><div id="calendar"></div></main>
+  <main id="main"></main>
 </div>
-
 <div id="overlay"><div id="modal" role="dialog" aria-modal="true"></div></div>
 
 <script>
+const H = 60;                       // px per hour (keep in sync with --h)
+const WORK_START = 8, WORK_END = 17; // darker band, like the scheduler
+const DAY = 86400000, HOUR = 3600000;
+const MONTHS = ["January","February","March","April","May","June","July","August","September","October","November","December"];
+
 const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;" }[c]));
-const fmtDT = (iso) => iso ? new Date(iso).toLocaleString([], { dateStyle:"medium", timeStyle:"short" }) : "—";
-const fmtD  = (iso) => iso ? new Date(iso).toLocaleDateString([], { dateStyle:"medium" }) : "—";
-const row = (label, val) => val ? \`<p><strong>\${label}:</strong> \${esc(Array.isArray(val) ? val.join(", ") : val)}</p>\` : "";
+const pad = (n) => String(n).padStart(2, "0");
+
+// FHIR times carry the clinic's UTC offset. We show the clinic's wall-clock time
+// (what the EHR shows), so read the digits and ignore the browser timezone.
+const wall = (iso) => {
+  const m = /^(\\d{4})-(\\d{2})-(\\d{2})(?:T(\\d{2}):(\\d{2}))?/.exec(iso || "");
+  return m ? Date.UTC(+m[1], +m[2] - 1, +m[3], +(m[4] || 0), +(m[5] || 0)) : null;
+};
+const parts12 = (ms) => { const d = new Date(ms); const h = d.getUTCHours(); return { t: \`\${pad(h % 12 || 12)}:\${pad(d.getUTCMinutes())}\`, ap: h >= 12 ? "PM" : "AM" }; };
+const tStr = (ms) => { const p = parts12(ms); return \`\${p.t} \${p.ap}\`; };
+const dStr = (ms) => { const d = new Date(ms); return \`\${MONTHS[d.getUTCMonth()]} \${pad(d.getUTCDate())}, \${d.getUTCFullYear()}\`; };
+const dtStr = (ms) => \`\${dStr(ms)} \${tStr(ms)}\`;
+const isoDay = (ms) => new Date(ms).toISOString().slice(0, 10);
+const row = (label, val) => (val && (!Array.isArray(val) || val.length)) ? \`<p><strong>\${label}:</strong> \${esc(Array.isArray(val) ? val.join(", ") : val)}</p>\` : "";
 
 function renderPatient(p) {
   const initials = (p.name || "?").split(/\\s+/).map((w) => w[0]).slice(0, 2).join("").toUpperCase();
   const item = (k, v) => v ? \`<div><dt>\${k}</dt><dd>\${esc(Array.isArray(v) ? v.join(", ") : v)}</dd></div>\` : "";
+  const dob = wall(p.birthDate);
   document.getElementById("patientCard").innerHTML = \`
     <div class="avatar">\${esc(initials)}</div>
     <h1>\${esc(p.name)}</h1>
     <div class="sub"><span class="badge">\${esc(p.gender || "")}</span> \${p.mrn ? "· MRN " + esc(p.mrn) : ""}</div>
     <dl>
-      \${item("Date of birth", fmtD(p.birthDate))}
+      \${item("Date of birth", dob ? dStr(dob) : "")}
       \${item("Phone", p.phone)}
       \${item("Email", p.email)}
       \${item("Address", p.address)}
@@ -214,33 +252,9 @@ function renderPatient(p) {
     </dl>\`;
 }
 
-function openModal(e) {
-  const x = e.extendedProps;
-  const sameDay = e.start && e.end && e.start.toDateString() === e.end.toDateString();
-  document.getElementById("modal").innerHTML = \`
-    <button class="close" id="closeBtn">Close</button>
-    <h2>\${esc(x.visitType)}</h2>
-    <div class="sub">\${esc(fmtDT(e.start))} → \${esc(sameDay ? e.end.toLocaleTimeString([], {timeStyle:"short"}) : fmtDT(e.end))}</div>
-    <div class="sec"><h3>Visit</h3>
-      \${row("Visit type", x.visitType)}
-      \${row("Status", x.ecwStatus || x.status)}
-      \${row("Class", x.encounterClass)}
-      \${row("Disposition", x.disposition)}
-      \${row("From", fmtDT(e.start))}
-      \${row("To", fmtDT(e.end))}
-    </div>
-    <div class="sec"><h3>Practitioner</h3>
-      \${row("Name", x.practitioner.name)}
-      \${row("Phone", x.practitioner.phone)}
-      \${row("Email", x.practitioner.email)}
-    </div>
-    <div class="sec"><h3>Organization</h3>
-      \${row("Name", x.organization.name)}
-      \${row("Address", x.organization.address)}
-      \${row("Phone", x.organization.phone)}
-      \${row("Email", x.organization.email)}
-      \${x.location ? row("Location", x.location.name) : ""}
-    </div>\`;
+/* ---------- modal ---------- */
+function showModal(html) {
+  document.getElementById("modal").innerHTML = \`<button class="close" id="closeBtn">Close</button>\` + html;
   document.getElementById("overlay").classList.add("open");
   document.getElementById("closeBtn").onclick = closeModal;
 }
@@ -248,36 +262,153 @@ function closeModal() { document.getElementById("overlay").classList.remove("ope
 document.getElementById("overlay").addEventListener("click", (ev) => { if (ev.target.id === "overlay") closeModal(); });
 document.addEventListener("keydown", (ev) => { if (ev.key === "Escape") closeModal(); });
 
+function practitionerBlock(x) {
+  return \`<div class="sec"><h3>Practitioner</h3>\${row("Name", x.practitioner.name)}\${row("Phone", x.practitioner.phone)}\${row("Email", x.practitioner.email)}</div>\`;
+}
+function orgBlock(x) {
+  return \`<div class="sec"><h3>Organization</h3>\${row("Name", x.organization.name)}\${row("Address", x.organization.address)}\${row("Phone", x.organization.phone)}\${row("Email", x.organization.email)}\${x.location ? row("Location", x.location.name) : ""}</div>\`;
+}
+function openEncounter(x) {
+  showModal(\`
+    <h2>\${esc(x.visitType)}</h2>
+    <div class="sub">\${esc(dtStr(x.sMs))} → \${esc(x.sMs - x.sMs % DAY === x.eMs - x.eMs % DAY ? tStr(x.eMs) : dtStr(x.eMs))}</div>
+    <div class="sec"><h3>Visit</h3>
+      \${row("Visit type", x.visitType)}\${row("Status", x.ecwStatus || x.status)}\${row("Class", x.encounterClass)}\${row("Disposition", x.disposition)}
+      \${row("From", dtStr(x.sMs))}\${row("To", dtStr(x.eMs))}
+    </div>
+    \${practitionerBlock(x)}\${orgBlock(x)}\`);
+}
+function openProvider(x) { showModal(\`<h2>\${esc(x.practitioner.name)}</h2>\${practitionerBlock(x)}\${orgBlock(x)}\`); }
+
+/* ---------- day view ---------- */
+let EVENTS = [];
+let currentDay = 0;
+
+function layout(list, dayStart, dayEnd) {
+  const minMs = (22 / H) * HOUR;
+  const items = list.map((e) => {
+    const s = Math.max(e.sMs, dayStart), en = Math.min(e.eMs, dayEnd);
+    return { e, s, en, eff: Math.max(en, s + minMs) };
+  }).sort((a, b) => a.s - b.s);
+  const out = []; let cluster = [], clusterEnd = -1, lanesEnd = [];
+  const flush = () => { cluster.forEach((i) => (i.lanes = lanesEnd.length)); out.push(...cluster); cluster = []; lanesEnd = []; clusterEnd = -1; };
+  items.forEach((it) => {
+    if (cluster.length && it.s >= clusterEnd) flush();
+    let l = lanesEnd.findIndex((x) => x <= it.s);
+    if (l < 0) l = lanesEnd.length;
+    lanesEnd[l] = it.eff; it.lane = l; cluster.push(it);
+    clusterEnd = Math.max(clusterEnd, it.eff);
+  });
+  flush();
+  return out;
+}
+
+function renderDay() {
+  const dayStart = currentDay, dayEnd = currentDay + DAY;
+  const todays = EVENTS.filter((e) => e.sMs < dayEnd && e.eMs > dayStart);
+
+  const groups = new Map();
+  todays.forEach((e) => { const k = e.practitioner.name || "Unassigned"; if (!groups.has(k)) groups.set(k, []); groups.get(k).push(e); });
+  const cols = groups.size ? [...groups.entries()] : [["No encounters", []]];
+
+  const timeCol = () => {
+    let s = "";
+    for (let h = 0; h < 24; h++) { const p = parts12(Date.UTC(2000, 0, 1, h, 0)); s += \`<div style="top:calc(var(--h) * \${h})">\${p.t} <small>\${p.ap}</small></div>\`; }
+    return \`<div class="tl">\${s}</div>\`;
+  };
+
+  let head = \`<div class="hd"></div>\`, body = timeCol();
+  cols.forEach(([name, list]) => {
+    const first = list[0];
+    head += \`<div class="hd"><b>\${esc(name)}</b><br>\${first ? \`<i class="info" data-ev="\${esc(first.id)}" title="Practitioner details">i</i>\` : ""}</div>\`;
+    const evs = layout(list, dayStart, dayEnd).map((it) => {
+      const top = ((it.s - dayStart) / HOUR) * H;
+      const height = Math.max(((it.en - it.s) / HOUR) * H, 22);
+      const small = height < 40;
+      const range = \`\${tStr(it.s)} – \${tStr(it.en)}\`;
+      return \`<div class="ev" data-ev="\${esc(it.e.id)}" title="\${esc(it.e.visitType + " • " + range)}"
+        style="top:\${top}px;height:\${height}px;left:\${(it.lane / it.lanes) * 100}%;width:calc(\${100 / it.lanes}% - 2px)">
+        \${small ? \`<b>\${esc(tStr(it.s))} · \${esc(it.e.visitType)}</b>\` : \`<b>\${esc(it.e.visitType)}</b><span>\${esc(range)}</span>\`}</div>\`;
+    }).join("");
+    body += \`<div class="col"><div class="work" style="top:calc(var(--h) * \${WORK_START});height:calc(var(--h) * \${WORK_END - WORK_START})"></div>\${evs}</div>\`;
+  });
+  head += \`<div class="hd"></div>\`; body += timeCol();
+
+  const grid = document.getElementById("grid");
+  grid.style.gridTemplateColumns = \`92px repeat(\${cols.length}, minmax(220px, 1fr)) 92px\`;
+  grid.innerHTML = head + body;
+
+  document.getElementById("dayLabel").textContent = dStr(currentDay);
+  document.getElementById("dayCount").textContent = todays.length ? \`\${todays.length} encounter\${todays.length > 1 ? "s" : ""}\` : "No encounters";
+  document.getElementById("datePick").value = isoDay(currentDay);
+  document.getElementById("jump").value = "";
+
+  const scroller = document.getElementById("scroller");
+  const firstTop = todays.length ? Math.min(...todays.map((e) => ((Math.max(e.sMs, dayStart) - dayStart) / HOUR) * H)) : WORK_START * H;
+  scroller.scrollTop = Math.max(firstTop - 120, 0);
+}
+
+function setDay(ms) { currentDay = ms - (ms % DAY); renderDay(); }
+
+function buildCalendar(events) {
+  EVENTS = events;
+  const counts = new Map();
+  EVENTS.forEach((e) => { const d = e.sMs - (e.sMs % DAY); counts.set(d, (counts.get(d) || 0) + 1); });
+  const days = [...counts.keys()].sort((a, b) => a - b);
+  const jumpOpts = days.map((d) => \`<option value="\${d}">\${esc(dStr(d))} (\${counts.get(d)})</option>\`).join("");
+
+  document.getElementById("main").innerHTML = \`
+    <div class="dv">
+      <div class="dv-bar">
+        <button class="btn" id="todayBtn">Today</button>
+        <div class="mid"><button class="nav" id="prev" aria-label="Previous day">&#8249;</button><span id="dayLabel"></span><button class="nav" id="next" aria-label="Next day">&#8250;</button><span id="dayCount" style="font-size:12px;opacity:.85"></span></div>
+        <input type="date" id="datePick">
+        <select id="jump"><option value="">Jump to encounter day…</option>\${jumpOpts}</select>
+      </div>
+      <div class="dv-scroll" id="scroller"><div class="grid" id="grid"></div></div>
+    </div>\`;
+
+  document.getElementById("prev").onclick = () => setDay(currentDay - DAY);
+  document.getElementById("next").onclick = () => setDay(currentDay + DAY);
+  document.getElementById("todayBtn").onclick = () => { const n = new Date(); setDay(Date.UTC(n.getFullYear(), n.getMonth(), n.getDate())); };
+  document.getElementById("datePick").onchange = (e) => { const t = wall(e.target.value); if (t !== null) setDay(t); };
+  document.getElementById("jump").onchange = (e) => { if (e.target.value) setDay(+e.target.value); };
+  document.getElementById("grid").addEventListener("click", (ev) => {
+    const info = ev.target.closest(".info"), evEl = ev.target.closest(".ev");
+    const id = (info || evEl)?.dataset.ev;
+    const x = EVENTS.find((e) => e.id === id);
+    if (!x) return;
+    info ? openProvider(x) : openEncounter(x);
+  });
+
+  // Start on today if it has encounters, otherwise the encounter day closest to today
+  const n = new Date(), today = Date.UTC(n.getFullYear(), n.getMonth(), n.getDate());
+  const start = days.length ? days.reduce((a, b) => (Math.abs(b - today) < Math.abs(a - today) ? b : a)) : today;
+  setDay(start);
+}
+
 (async function init() {
   try {
-    const sid = new URLSearchParams(location.search).get("sid") || "";\n    const r = await fetch("/api/data?sid=" + encodeURIComponent(sid));
+    const sid = new URLSearchParams(location.search).get("sid") || "";
+    const r = await fetch("/api/data?sid=" + encodeURIComponent(sid));
     const data = await r.json();
     if (!r.ok) throw new Error(data.error || "Failed");
 
     renderPatient(data.patient);
 
     if (!data.encounters) {
-      document.querySelector("main").style.display = "none";
+      document.getElementById("main").style.display = "none";
       document.querySelector(".wrap").style.gridTemplateColumns = "minmax(0, 480px)";
       return;
     }
 
-    const events = data.encounters.filter((e) => e.start).map((e) => ({
-      id: e.id, title: e.visitType, start: e.start, end: e.end || undefined, extendedProps: e,
-    }));
-    events.sort((a, b) => new Date(a.start) - new Date(b.start));
-
-    const cal = new FullCalendar.Calendar(document.getElementById("calendar"), {
-      initialView: "dayGridMonth",
-      initialDate: events.length ? events[0].start : undefined,
-      height: "auto",
-      headerToolbar: { left: "prev,next today", center: "title", right: "dayGridMonth,timeGridWeek,listMonth" },
-      events,
-      eventDisplay: "block",
-      noEventsContent: "No encounters for this patient",
-      eventClick: (info) => { info.jsEvent.preventDefault(); openModal(info.event); },
+    const events = data.encounters.filter((e) => e.start).map((e) => {
+      const sMs = wall(e.start);
+      let eMs = e.end ? wall(e.end) : null;
+      if (eMs === null || eMs <= sMs) eMs = sMs + 15 * 60000;
+      return { ...e, sMs, eMs };
     });
-    cal.render();
+    buildCalendar(events);
   } catch (err) {
     document.getElementById("patientCard").innerHTML = \`<div id="state">⚠️ \${esc(err.message)}</div>\`;
   }
@@ -299,7 +430,7 @@ app.get("/api/data", async (req, res) => {
   try {
     const patientRes = await fhirGet(session, `Patient/${session.patient}`);
     const encounters = FETCH_ENCOUNTERS
-      ? await fhirSearchAll(session, `Encounter?patient=${session.patient}&_count=100`)
+      ? await fhirSearchAll(session, `Encounter?patient=${session.patient}`)
       : [];
 
     const provRef = (e) =>
