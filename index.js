@@ -16,7 +16,7 @@ const AUTH_URL = "https://oauthserver.eclinicalworks.com/oauth/oauth2/authorize"
 const TOKEN_URL = "https://oauthserver.eclinicalworks.com/oauth/oauth2/token";
 
 // Turn on later to also load encounters + practitioner/organization/location
-const FETCH_ENCOUNTERS = false;
+const FETCH_ENCOUNTERS = true;
 
 // 🧠 In-memory store (demo only – use Redis/DB in production)
 const sessionStore = {};
