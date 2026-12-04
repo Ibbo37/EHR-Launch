@@ -15,6 +15,9 @@ const REDIRECT_URI = process.env.REDIRECT_URI || "https://ehr-launch.onrender.co
 const AUTH_URL = "https://oauthserver.eclinicalworks.com/oauth/oauth2/authorize";
 const TOKEN_URL = "https://oauthserver.eclinicalworks.com/oauth/oauth2/token";
 
+// Turn on later to also load encounters + practitioner/organization/location
+const FETCH_ENCOUNTERS = false;
+
 // 🧠 In-memory store (demo only – use Redis/DB in production)
 const sessionStore = {};
 
@@ -253,6 +256,12 @@ document.addEventListener("keydown", (ev) => { if (ev.key === "Escape") closeMod
 
     renderPatient(data.patient);
 
+    if (!data.encounters) {
+      document.querySelector("main").style.display = "none";
+      document.querySelector(".wrap").style.gridTemplateColumns = "minmax(0, 480px)";
+      return;
+    }
+
     const events = data.encounters.filter((e) => e.start).map((e) => ({
       id: e.id, title: e.visitType, start: e.start, end: e.end || undefined, extendedProps: e,
     }));
@@ -288,10 +297,10 @@ app.get("/api/data", async (req, res) => {
   if (!session?.access_token) return res.status(401).json({ error: "Not logged in. Launch from the EHR again." });
 
   try {
-    const [patientRes, encounters] = await Promise.all([
-      fhirGet(session, `Patient/${session.patient}`),
-      fhirSearchAll(session, `Encounter?patient=${session.patient}&_count=100`),
-    ]);
+    const patientRes = await fhirGet(session, `Patient/${session.patient}`);
+    const encounters = FETCH_ENCOUNTERS
+      ? await fhirSearchAll(session, `Encounter?patient=${session.patient}&_count=100`)
+      : [];
 
     const provRef = (e) =>
       e.participant?.[0]?.individual?.reference ||
@@ -338,7 +347,7 @@ app.get("/api/data", async (req, res) => {
         language: patientRes.communication?.[0]?.language?.text,
         mrn: patientRes.identifier?.find((i) => i.use === "secondary")?.value,
       },
-      encounters: events,
+      encounters: FETCH_ENCOUNTERS ? events : undefined,
     });
   } catch (err) {
     console.error("Data Error:", err.response?.data || err.message);
