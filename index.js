@@ -54,34 +54,97 @@ async function fhirGet(session, urlOrPath) {
   return r.data;
 }
 
-// Fetch every page of a searchset Bundle
-async function fhirSearchAll(session, firstUrl) {
-  const out = [];
-  let url = firstUrl;
-  let guard = 0;
-  while (url && guard++ < 20) {
-    const bundle = await fhirGet(session, url);
-    (bundle.entry || []).forEach((e) => e.resource && out.push(e.resource));
-    url = (bundle.link || []).find((l) => l.relation === "next")?.url;
-  }
-  return out;
-}
-
-// Read each unique reference once, tolerate failures
+// Resolve each Practitioner/Organization/Location reference once per session (cached)
 async function resolveRefs(session, refs) {
-  const unique = [...new Set(refs.filter(Boolean))];
-  const map = {};
+  const cache = (session.refCache = session.refCache || {});
+  const todo = [...new Set(refs.filter(Boolean))].filter((r) => !(r in cache));
   await Promise.all(
-    unique.map(async (ref) => {
+    todo.map(async (ref) => {
       try {
-        map[ref] = await fhirGet(session, ref);
+        cache[ref] = await fhirGet(session, ref);
       } catch (e) {
         console.error("Ref fail:", ref, e.response?.status);
-        map[ref] = null;
+        cache[ref] = null;
       }
     })
   );
-  return map;
+  return cache;
+}
+
+const provRef = (e) =>
+  e.participant?.[0]?.individual?.reference ||
+  e.extension?.find((x) => x.url.endsWith("/resource/provider"))?.valueReference?.reference;
+
+function mapEncounter(e, cache) {
+  const pRef = provRef(e);
+  const oRef = e.serviceProvider?.reference;
+  const lRef = e.location?.[0]?.location?.reference;
+  const prac = cache[pRef];
+  const org = cache[oRef];
+  const loc = cache[lRef];
+  return {
+    id: e.id,
+    start: e.period?.start,
+    end: e.period?.end,
+    status: e.status,
+    ecwStatus: e.extension?.find((x) => x.url.endsWith("/encounter/status"))?.valueString,
+    visitType: e.type?.[0]?.text || e.type?.[0]?.coding?.[0]?.display || "Visit",
+    encounterClass: e.class?.display,
+    disposition: e.hospitalization?.dischargeDisposition?.text,
+    practitioner: prac
+      ? { name: fmtName(prac.name), phone: telecom(prac.telecom, "phone"), email: telecom(prac.telecom, "email") }
+      : { name: pRef ? "Unavailable" : "Not assigned" },
+    organization: org
+      ? { name: org.name, address: fmtAddress(org.address), phone: telecom(org.telecom, "phone"), email: telecom(org.telecom, "email") }
+      : { name: oRef ? "Unavailable" : "Not provided" },
+    location: loc ? { name: loc.name, address: fmtAddress(loc.address) } : null,
+  };
+}
+
+// The 'next' link can carry a different host than our iss. We keep only its query
+// (the page token) and re-apply it to our own iss, so the token is never sent elsewhere.
+function nextUrlOf(session, bundle) {
+  const l = (bundle.link || []).find((x) => x.relation === "next");
+  if (!l?.url) return null;
+  try {
+    return `${session.iss}/Encounter${new URL(l.url).search}`;
+  } catch {
+    return null;
+  }
+}
+
+// Fetch ONE page of encounters, resolve its references, append to the session
+async function processPage(session, url) {
+  const st = session.enc;
+  const bundle = await fhirGet(session, url);
+  const encs = (bundle.entry || []).map((x) => x.resource).filter((r) => r && r.resourceType === "Encounter");
+  await resolveRefs(session, encs.flatMap((e) => [provRef(e), e.serviceProvider?.reference, e.location?.[0]?.location?.reference]));
+  encs.forEach((e) => {
+    if (st.seen.has(e.id)) return;
+    st.seen.add(e.id);
+    st.items.push(mapEncounter(e, session.refCache));
+  });
+  st.pages++;
+  st.nextUrl = nextUrlOf(session, bundle);
+}
+
+// Keep following 'next' links in the background; the UI polls /api/encounters
+function runBackground(session) {
+  const st = session.enc;
+  if (st.running || st.done) return;
+  st.running = true;
+  st.error = null;
+  (async () => {
+    try {
+      while (st.nextUrl && st.pages < 500) await processPage(session, st.nextUrl);
+      st.done = true;
+    } catch (err) {
+      st.error = err.response?.status ? `FHIR error ${err.response.status}` : err.message;
+      console.error("Background paging error:", err.response?.data || err.message);
+    } finally {
+      st.running = false;
+    }
+  })();
 }
 
 // ---------- Step 1: EHR launch ----------
@@ -192,6 +255,7 @@ const INDEX_HTML = `<!DOCTYPE html>
   .ev:hover { filter:brightness(1.1); box-shadow:0 2px 8px rgba(0,0,0,.35); z-index:3; }
   .ev b { display:block; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
   .ev span { display:block; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; opacity:.92; }
+  .dv-bar .ls { font-size:12px; opacity:.95; display:inline-flex; align-items:center; gap:6px; }
   .empty { position:sticky; top:70px; z-index:4; text-align:center; padding:12px; color:#fff; font-size:13px; }
 
   /* modal */
@@ -216,6 +280,7 @@ const INDEX_HTML = `<!DOCTYPE html>
 const H = 60;                       // px per hour (keep in sync with --h)
 const WORK_START = 8, WORK_END = 17; // darker band, like the scheduler
 const DAY = 86400000, HOUR = 3600000;
+const SID = new URLSearchParams(location.search).get("sid") || "";
 const MONTHS = ["January","February","March","April","May","June","July","August","September","October","November","December"];
 
 const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;" }[c]));
@@ -303,7 +368,8 @@ function layout(list, dayStart, dayEnd) {
   return out;
 }
 
-function renderDay() {
+function renderDay(keepScroll) {
+  const prevTop = document.getElementById("scroller")?.scrollTop || 0;
   const dayStart = currentDay, dayEnd = currentDay + DAY;
   const todays = EVENTS.filter((e) => e.sMs < dayEnd && e.eMs > dayStart);
 
@@ -344,26 +410,76 @@ function renderDay() {
   document.getElementById("jump").value = "";
 
   const scroller = document.getElementById("scroller");
+  if (keepScroll) { scroller.scrollTop = prevTop; return; }
   const firstTop = todays.length ? Math.min(...todays.map((e) => ((Math.max(e.sMs, dayStart) - dayStart) / HOUR) * H)) : WORK_START * H;
   scroller.scrollTop = Math.max(firstTop - 120, 0);
 }
 
 function setDay(ms) { currentDay = ms - (ms % DAY); renderDay(); }
 
-function buildCalendar(events) {
-  EVENTS = events;
+const toEvent = (e) => {
+  const sMs = wall(e.start);
+  if (sMs === null) return null;
+  let eMs = e.end ? wall(e.end) : null;
+  if (eMs === null || eMs <= sMs) eMs = sMs + 15 * 60000;
+  return { ...e, sMs, eMs };
+};
+
+let jumpSig = "";
+function updateJump() {
   const counts = new Map();
   EVENTS.forEach((e) => { const d = e.sMs - (e.sMs % DAY); counts.set(d, (counts.get(d) || 0) + 1); });
   const days = [...counts.keys()].sort((a, b) => a - b);
-  const jumpOpts = days.map((d) => \`<option value="\${d}">\${esc(dStr(d))} (\${counts.get(d)})</option>\`).join("");
+  const sig = days.map((d) => d + ":" + counts.get(d)).join(",");
+  if (sig !== jumpSig) {
+    jumpSig = sig;
+    document.getElementById("jump").innerHTML = \`<option value="">Jump to encounter day…</option>\` +
+      days.map((d) => \`<option value="\${d}">\${esc(dStr(d))} (\${counts.get(d)})</option>\`).join("");
+  }
+  return days;
+}
 
+/* ---------- background loading of remaining pages ---------- */
+let serverCount = 0, pollTimer = null;
+function setStatus(kind, n) {
+  const el = document.getElementById("loadStatus");
+  if (!el) return;
+  if (kind === "loading") el.textContent = \`⟳ Loading more… (\${n} loaded)\`;
+  else if (kind === "done") {
+    el.textContent = \`✓ All \${n} loaded\`;
+    setTimeout(() => { if (el.textContent.startsWith("✓")) el.textContent = ""; }, 4000);
+  } else {
+    el.innerHTML = \`⚠ Couldn’t load all encounters (\${n} loaded) <button class="btn" id="retryBtn">Retry</button>\`;
+    document.getElementById("retryBtn").onclick = () => { setStatus("loading", serverCount); poll(true); };
+  }
+}
+
+async function poll(retry) {
+  clearTimeout(pollTimer);
+  let again = true;
+  try {
+    const r = await fetch(\`/api/encounters?sid=\${encodeURIComponent(SID)}&since=\${serverCount}\${retry ? "&retry=1" : ""}\`);
+    const d = await r.json();
+    if (!r.ok) throw new Error(d.error || "Failed");
+    serverCount += d.items.length;
+    const fresh = d.items.map(toEvent).filter(Boolean);
+    if (fresh.length) { EVENTS.push(...fresh); updateJump(); renderDay(true); }   // refresh in place, keep scroll
+    if (d.error) { setStatus("error", serverCount); again = false; }
+    else if (d.done) { setStatus("done", serverCount); again = false; }
+    else setStatus("loading", serverCount);
+  } catch (e) { setStatus("error", serverCount); again = false; }
+  if (again) pollTimer = setTimeout(() => poll(false), 1500);
+}
+
+function buildCalendar(events, loading) {
+  EVENTS = events;
   document.getElementById("main").innerHTML = \`
     <div class="dv">
       <div class="dv-bar">
         <button class="btn" id="todayBtn">Today</button>
-        <div class="mid"><button class="nav" id="prev" aria-label="Previous day">&#8249;</button><span id="dayLabel"></span><button class="nav" id="next" aria-label="Next day">&#8250;</button><span id="dayCount" style="font-size:12px;opacity:.85"></span></div>
+        <div class="mid"><button class="nav" id="prev" aria-label="Previous day">&#8249;</button><span id="dayLabel"></span><button class="nav" id="next" aria-label="Next day">&#8250;</button><span id="dayCount" style="font-size:12px;opacity:.85"></span><span class="ls" id="loadStatus"></span></div>
         <input type="date" id="datePick">
-        <select id="jump"><option value="">Jump to encounter day…</option>\${jumpOpts}</select>
+        <select id="jump"><option value="">Jump to encounter day…</option></select>
       </div>
       <div class="dv-scroll" id="scroller"><div class="grid" id="grid"></div></div>
     </div>\`;
@@ -381,16 +497,18 @@ function buildCalendar(events) {
     info ? openProvider(x) : openEncounter(x);
   });
 
-  // Start on today if it has encounters, otherwise the encounter day closest to today
+  // Start on the encounter day closest to today (decided once, from the first page)
+  const days = updateJump();
   const n = new Date(), today = Date.UTC(n.getFullYear(), n.getMonth(), n.getDate());
   const start = days.length ? days.reduce((a, b) => (Math.abs(b - today) < Math.abs(a - today) ? b : a)) : today;
   setDay(start);
+
+  if (loading) { setStatus("loading", serverCount); pollTimer = setTimeout(() => poll(false), 1000); }
 }
 
 (async function init() {
   try {
-    const sid = new URLSearchParams(location.search).get("sid") || "";
-    const r = await fetch("/api/data?sid=" + encodeURIComponent(sid));
+    const r = await fetch("/api/data?sid=" + encodeURIComponent(SID));
     const data = await r.json();
     if (!r.ok) throw new Error(data.error || "Failed");
 
@@ -401,14 +519,8 @@ function buildCalendar(events) {
       document.querySelector(".wrap").style.gridTemplateColumns = "minmax(0, 480px)";
       return;
     }
-
-    const events = data.encounters.filter((e) => e.start).map((e) => {
-      const sMs = wall(e.start);
-      let eMs = e.end ? wall(e.end) : null;
-      if (eMs === null || eMs <= sMs) eMs = sMs + 15 * 60000;
-      return { ...e, sMs, eMs };
-    });
-    buildCalendar(events);
+    serverCount = data.encounters.length;
+    buildCalendar(data.encounters.filter((e) => e.start).map(toEvent).filter(Boolean), data.loading);
   } catch (err) {
     document.getElementById("patientCard").innerHTML = \`<div id="state">⚠️ \${esc(err.message)}</div>\`;
   }
@@ -429,44 +541,7 @@ app.get("/api/data", async (req, res) => {
 
   try {
     const patientRes = await fhirGet(session, `Patient/${session.patient}`);
-    const encounters = FETCH_ENCOUNTERS
-      ? await fhirSearchAll(session, `Encounter?patient=${session.patient}`)
-      : [];
-
-    const provRef = (e) =>
-      e.participant?.[0]?.individual?.reference ||
-      e.extension?.find((x) => x.url.endsWith("/resource/provider"))?.valueReference?.reference;
-
-    const refs = encounters.flatMap((e) => [provRef(e), e.serviceProvider?.reference, e.location?.[0]?.location?.reference]);
-    const resolved = await resolveRefs(session, refs);
-
-    const events = encounters.map((e) => {
-      const pRef = provRef(e);
-      const oRef = e.serviceProvider?.reference;
-      const lRef = e.location?.[0]?.location?.reference;
-      const prac = resolved[pRef];
-      const org = resolved[oRef];
-      const loc = resolved[lRef];
-      return {
-        id: e.id,
-        start: e.period?.start,
-        end: e.period?.end,
-        status: e.status,
-        ecwStatus: e.extension?.find((x) => x.url.endsWith("/encounter/status"))?.valueString,
-        visitType: e.type?.[0]?.text || e.type?.[0]?.coding?.[0]?.display || "Visit",
-        encounterClass: e.class?.display,
-        disposition: e.hospitalization?.dischargeDisposition?.text,
-        practitioner: prac
-          ? { name: fmtName(prac.name), phone: telecom(prac.telecom, "phone"), email: telecom(prac.telecom, "email") }
-          : { name: pRef ? "Unavailable" : "Not assigned" },
-        organization: org
-          ? { name: org.name, address: fmtAddress(org.address), phone: telecom(org.telecom, "phone"), email: telecom(org.telecom, "email") }
-          : { name: oRef ? "Unavailable" : "Not provided" },
-        location: loc ? { name: loc.name, address: fmtAddress(loc.address) } : null,
-      };
-    });
-
-    res.json({
+    const out = {
       patient: {
         name: fmtName(patientRes.name),
         birthDate: patientRes.birthDate,
@@ -478,12 +553,45 @@ app.get("/api/data", async (req, res) => {
         language: patientRes.communication?.[0]?.language?.text,
         mrn: patientRes.identifier?.find((i) => i.use === "secondary")?.value,
       },
-      encounters: FETCH_ENCOUNTERS ? events : undefined,
-    });
+    };
+
+    if (FETCH_ENCOUNTERS) {
+      // First page only is awaited. Remaining pages load in the background.
+      if (!session.encInit) {
+        session.encInit = (async () => {
+          session.enc = { items: [], seen: new Set(), pages: 0, nextUrl: null, done: false, running: false, error: null };
+          await processPage(session, `Encounter?patient=${session.patient}`);
+          if (session.enc.nextUrl) runBackground(session);
+          else session.enc.done = true;
+        })().catch((e) => {
+          session.encInit = null;
+          session.enc = null;
+          throw e;
+        });
+      }
+      await session.encInit;
+      const st = session.enc;
+      out.encounters = st.items;
+      out.loading = !st.done && !st.error;
+    }
+
+    res.json(out);
   } catch (err) {
     console.error("Data Error:", err.response?.data || err.message);
     res.status(err.response?.status || 500).json({ error: "FHIR fetch failed", details: err.response?.data || err.message });
   }
+});
+
+// UI polls this for encounters that arrived after the first page.
+// ?since=N returns only items after the first N; ?retry=1 resumes after an error.
+app.get("/api/encounters", (req, res) => {
+  const session = sessionStore[getSid(req)];
+  if (!session?.access_token) return res.status(401).json({ error: "Not logged in. Launch from the EHR again." });
+  const st = session.enc;
+  if (!st) return res.json({ items: [], total: 0, done: true, error: null });
+  if (req.query.retry && st.error && !st.running) runBackground(session);
+  const since = Math.max(parseInt(req.query.since, 10) || 0, 0);
+  res.json({ items: st.items.slice(since), total: st.items.length, done: st.done, error: st.error, pages: st.pages });
 });
 
 app.listen(PORT, () => console.log(`Server running on http://localhost:${PORT}`));
